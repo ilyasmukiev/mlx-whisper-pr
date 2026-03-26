@@ -52,6 +52,7 @@ class MultiHeadAttention(nn.Module):
         xa=None,
         mask=None,
         kv_cache=None,
+        use_flash_attention=True,
     ):
         q = self.query(x)
 
@@ -67,24 +68,53 @@ class MultiHeadAttention(nn.Module):
         else:
             k, v = kv_cache
 
-        wv, qk = self.qkv_attention(q, k, v, mask)
+        wv, qk = self.qkv_attention(q, k, v, mask, use_flash=use_flash_attention)
         return self.out(wv), (k, v), qk
 
-    def qkv_attention(self, q, k, v, mask=None):
+    def qkv_attention(self, q, k, v, mask=None, use_flash=True):
         n_batch, n_ctx, n_state = q.shape
-        scale = (n_state // self.n_head) ** -0.25
-        q = q.reshape(*q.shape[:2], self.n_head, -1).transpose(0, 2, 1, 3) * scale
-        k = k.reshape(*k.shape[:2], self.n_head, -1).transpose(0, 2, 3, 1) * scale
-        v = v.reshape(*v.shape[:2], self.n_head, -1).transpose(0, 2, 1, 3)
+        head_dim = n_state // self.n_head
+        seq_k = k.shape[1]
 
-        qk = q @ k
-        if mask is not None:
-            qk = qk + mask[:n_ctx, :n_ctx]
+        if use_flash and hasattr(mx, "fast"):
+            # Flash Attention path: faster, but does not return attention weights
+            scale = head_dim ** -0.5
+            q = q.reshape(n_batch, n_ctx, self.n_head, head_dim).transpose(0, 2, 1, 3)
+            k = k.reshape(n_batch, seq_k, self.n_head, head_dim).transpose(0, 2, 1, 3)
+            v = v.reshape(n_batch, seq_k, self.n_head, head_dim).transpose(0, 2, 1, 3)
 
-        w = mx.softmax(qk, axis=-1, precise=True)
-        out = (w @ v).transpose(0, 2, 1, 3)
-        out = out.reshape(n_batch, n_ctx, n_state)
-        return out, qk
+            # Handle causal mask for flash attention
+            if mask is not None:
+                if n_ctx < seq_k:
+                    # Autoregressive mode with KV cache: q has 1 token, k has all cached tokens.
+                    # No masking needed since KV cache only contains valid past tokens.
+                    flash_mask = None
+                else:
+                    # Initial pass: use causal mask sliced to actual sequence length
+                    flash_mask = mask[:n_ctx, :seq_k]
+            else:
+                flash_mask = None
+
+            out = mx.fast.scaled_dot_product_attention(
+                q, k, v, scale=scale, mask=flash_mask
+            )
+            out = out.transpose(0, 2, 1, 3).reshape(n_batch, n_ctx, n_state)
+            return out, None
+        else:
+            # Standard path: returns QK weights (needed for word timestamps)
+            scale = head_dim ** -0.25
+            q = q.reshape(n_batch, n_ctx, self.n_head, head_dim).transpose(0, 2, 1, 3) * scale
+            k = k.reshape(n_batch, -1, self.n_head, head_dim).transpose(0, 2, 3, 1) * scale
+            v = v.reshape(n_batch, -1, self.n_head, head_dim).transpose(0, 2, 1, 3)
+
+            qk = q @ k
+            if mask is not None:
+                qk = qk + mask[:n_ctx, :n_ctx]
+
+            w = mx.softmax(qk, axis=-1, precise=True)
+            out = (w @ v).transpose(0, 2, 1, 3)
+            out = out.reshape(n_batch, n_ctx, n_state)
+            return out, qk
 
 
 class ResidualAttentionBlock(nn.Module):
@@ -104,14 +134,18 @@ class ResidualAttentionBlock(nn.Module):
         self.mlp2 = nn.Linear(n_mlp, n_state)
         self.mlp_ln = nn.LayerNorm(n_state)
 
-    def __call__(self, x, xa=None, mask=None, kv_cache=None):
+    def __call__(self, x, xa=None, mask=None, kv_cache=None, use_flash_attention=True):
         kv, cross_kv = kv_cache if kv_cache else (None, None)
-        y, kv, _ = self.attn(self.attn_ln(x), mask=mask, kv_cache=kv)
+        y, kv, _ = self.attn(
+            self.attn_ln(x), mask=mask, kv_cache=kv,
+            use_flash_attention=use_flash_attention,
+        )
         x += y
         cross_qk = None
         if self.cross_attn:
             y, cross_kv, cross_qk = self.cross_attn(
-                self.cross_attn_ln(x), xa, kv_cache=cross_kv
+                self.cross_attn_ln(x), xa, kv_cache=cross_kv,
+                use_flash_attention=use_flash_attention,
             )
             x += y
         x = x + self.mlp2(nn.gelu(self.mlp1(self.mlp_ln(x))))
@@ -173,7 +207,7 @@ class TextDecoder(nn.Module):
             dtype
         )
 
-    def __call__(self, x, xa, kv_cache=None):
+    def __call__(self, x, xa, kv_cache=None, use_flash_attention=True):
         """
         x : mx.array, shape = (batch_size, <= n_ctx)
             the text tokens
@@ -191,7 +225,8 @@ class TextDecoder(nn.Module):
         cross_qk = [None] * len(self.blocks)
         for e, block in enumerate(self.blocks):
             x, kv_cache[e], cross_qk[e] = block(
-                x, xa, mask=self._mask, kv_cache=kv_cache[e]
+                x, xa, mask=self._mask, kv_cache=kv_cache[e],
+                use_flash_attention=use_flash_attention,
             )
 
         x = self.ln(x)
@@ -248,7 +283,10 @@ class Whisper(nn.Module):
         return self.decoder(tokens, audio_features)[0]
 
     def forward_with_cross_qk(self, mel, tokens):
-        logits, _, cross_qk = self.decoder(tokens, self.encoder(mel))
+        # Disable flash attention to get cross-attention QK weights for word timestamps
+        logits, _, cross_qk = self.decoder(
+            tokens, self.encoder(mel), use_flash_attention=False
+        )
         return logits, cross_qk
 
     def __call__(self, mel, tokens):

@@ -23,6 +23,264 @@ from .timing import add_word_timestamps
 from .tokenizer import LANGUAGES, get_tokenizer
 
 
+def _default_batch_size(dims) -> int:
+    """Select default batch_size based on model dimensions."""
+    n_params = dims.n_audio_layer * dims.n_audio_state  # rough proxy for model size
+    if n_params <= 256 * 384:      # tiny/base
+        return 16
+    elif n_params <= 512 * 768:    # small
+        return 12
+    elif n_params <= 1024 * 1024:  # medium
+        return 8
+    else:                          # large-v3
+        return 6
+
+
+def _decode_batch_with_fallback(
+    model, mel_batch, mel_segments, decode_options,
+    temperatures, compression_ratio_threshold,
+    logprob_threshold, no_speech_threshold,
+):
+    """Decode a batch of mel segments with temperature fallback per segment."""
+    # First pass: decode entire batch at lowest temperature
+    t = temperatures[0]
+    kwargs = {**decode_options}
+    if t > 0:
+        kwargs.pop("beam_size", None)
+        kwargs.pop("patience", None)
+    else:
+        kwargs.pop("best_of", None)
+
+    options = DecodingOptions(**kwargs, temperature=t)
+    results = model.decode(mel_batch, options)
+
+    if len(temperatures) <= 1:
+        return results
+
+    # Per-segment fallback for failed segments
+    final_results = list(results)
+    fallback_result = None
+    for i, result in enumerate(results):
+        needs_fallback = False
+        if compression_ratio_threshold is not None and result.compression_ratio > compression_ratio_threshold:
+            needs_fallback = True
+        if logprob_threshold is not None and result.avg_logprob < logprob_threshold:
+            needs_fallback = True
+        if no_speech_threshold is not None and result.no_speech_prob > no_speech_threshold:
+            needs_fallback = False
+
+        if needs_fallback:
+            # Re-decode this single segment with remaining temperatures
+            for t in temperatures[1:]:
+                kwargs = {**decode_options}
+                if t > 0:
+                    kwargs.pop("beam_size", None)
+                    kwargs.pop("patience", None)
+                else:
+                    kwargs.pop("best_of", None)
+                options = DecodingOptions(**kwargs, temperature=t)
+                fallback_result = model.decode(mel_segments[i][None], options)
+                if isinstance(fallback_result, list):
+                    fallback_result = fallback_result[0]
+
+                needs_fallback = False
+                if compression_ratio_threshold is not None and fallback_result.compression_ratio > compression_ratio_threshold:
+                    needs_fallback = True
+                if logprob_threshold is not None and fallback_result.avg_logprob < logprob_threshold:
+                    needs_fallback = True
+                if no_speech_threshold is not None and fallback_result.no_speech_prob > no_speech_threshold:
+                    needs_fallback = False
+
+                if not needs_fallback:
+                    final_results[i] = fallback_result
+                    break
+            else:
+                # Use last fallback result even if it still fails
+                if fallback_result is not None:
+                    final_results[i] = fallback_result
+
+    return final_results
+
+
+def _transcribe_batched(
+    model, mel, tokenizer, dtype, content_frames, batch_size,
+    decode_options, temperature, compression_ratio_threshold,
+    logprob_threshold, no_speech_threshold, condition_on_previous_text,
+    initial_prompt_tokens, word_timestamps, prepend_punctuations,
+    append_punctuations, verbose, language, seek_clips,
+):
+    input_stride = N_FRAMES // model.dims.n_audio_ctx
+    time_precision = input_stride * HOP_LENGTH / SAMPLE_RATE
+    all_tokens = []
+    all_segments = []
+
+    if initial_prompt_tokens:
+        all_tokens.extend(initial_prompt_tokens)
+    prompt_reset_since = 0
+
+    make_safe = lambda x: x
+    if verbose:
+        system_encoding = sys.getdefaultencoding()
+        if system_encoding != "utf-8":
+            make_safe = lambda x: x.encode(system_encoding, errors="replace").decode(system_encoding)
+
+    temperatures = (
+        [temperature] if isinstance(temperature, (int, float)) else list(temperature)
+    )
+
+    with tqdm.tqdm(total=content_frames, unit="frames", disable=verbose is not False) as pbar:
+        for seek_clip_start, seek_clip_end in seek_clips:
+            # Pre-slice this clip into fixed 30s chunks
+            clip_chunks = []
+            seek = seek_clip_start
+            while seek < seek_clip_end:
+                segment_size = min(N_FRAMES, content_frames - seek, seek_clip_end - seek)
+                clip_chunks.append((seek, segment_size))
+                seek += segment_size
+
+            # Process chunks in batches
+            for batch_start in range(0, len(clip_chunks), batch_size):
+                batch_chunk_info = clip_chunks[batch_start:batch_start + batch_size]
+
+                # Prepare mel segments
+                mel_segments = []
+                for chunk_seek, chunk_size in batch_chunk_info:
+                    mel_seg = mel[chunk_seek: chunk_seek + chunk_size]
+                    mel_seg = pad_or_trim(mel_seg, N_FRAMES, axis=-2).astype(dtype)
+                    mel_segments.append(mel_seg)
+
+                mel_batch = mx.stack(mel_segments, axis=0)  # (batch, N_FRAMES, n_mels)
+
+                # Set prompt for this batch
+                decode_options["prompt"] = all_tokens[prompt_reset_since:]
+
+                # Decode batch
+                batch_results = _decode_batch_with_fallback(
+                    model, mel_batch, mel_segments, decode_options,
+                    temperatures, compression_ratio_threshold,
+                    logprob_threshold, no_speech_threshold,
+                )
+
+                # Process each result
+                for idx, (result, (chunk_seek, chunk_size)) in enumerate(zip(batch_results, batch_chunk_info)):
+                    time_offset = float(chunk_seek * HOP_LENGTH / SAMPLE_RATE)
+                    segment_duration = chunk_size * HOP_LENGTH / SAMPLE_RATE
+
+                    tokens = np.array(result.tokens)
+
+                    # No speech check
+                    if no_speech_threshold is not None:
+                        should_skip = result.no_speech_prob > no_speech_threshold
+                        if logprob_threshold is not None and result.avg_logprob > logprob_threshold:
+                            should_skip = False
+                        if should_skip:
+                            pbar.update(chunk_size)
+                            continue
+
+                    current_segments = []
+
+                    # Parse timestamp tokens
+                    timestamp_tokens = tokens >= tokenizer.timestamp_begin
+                    consecutive = np.where(
+                        np.logical_and(timestamp_tokens[:-1], timestamp_tokens[1:])
+                    )[0]
+                    consecutive += 1
+
+                    single_timestamp_ending = timestamp_tokens[-2:].tolist() == [False, True]
+
+                    if len(consecutive) > 0:
+                        slices = consecutive.tolist()
+                        if single_timestamp_ending:
+                            slices.append(len(tokens))
+
+                        last_slice = 0
+                        for current_slice in slices:
+                            sliced_tokens = tokens[last_slice:current_slice]
+                            start_timestamp_pos = sliced_tokens[0].item() - tokenizer.timestamp_begin
+                            end_timestamp_pos = sliced_tokens[-1].item() - tokenizer.timestamp_begin
+                            current_segments.append({
+                                "seek": chunk_seek,
+                                "start": time_offset + start_timestamp_pos * time_precision,
+                                "end": time_offset + end_timestamp_pos * time_precision,
+                                "text": tokenizer.decode([t for t in sliced_tokens.tolist() if t < tokenizer.eot]),
+                                "tokens": sliced_tokens.tolist(),
+                                "temperature": result.temperature,
+                                "avg_logprob": result.avg_logprob,
+                                "compression_ratio": result.compression_ratio,
+                                "no_speech_prob": result.no_speech_prob,
+                            })
+                            last_slice = current_slice
+                    else:
+                        duration = segment_duration
+                        timestamps = tokens[timestamp_tokens.nonzero()[0]]
+                        if len(timestamps) > 0 and timestamps[-1].item() != tokenizer.timestamp_begin:
+                            last_timestamp_pos = timestamps[-1].item() - tokenizer.timestamp_begin
+                            duration = last_timestamp_pos * time_precision
+
+                        current_segments.append({
+                            "seek": chunk_seek,
+                            "start": time_offset,
+                            "end": time_offset + duration,
+                            "text": tokenizer.decode([t for t in tokens.tolist() if t < tokenizer.eot]),
+                            "tokens": tokens.tolist(),
+                            "temperature": result.temperature,
+                            "avg_logprob": result.avg_logprob,
+                            "compression_ratio": result.compression_ratio,
+                            "no_speech_prob": result.no_speech_prob,
+                        })
+
+                    # Word timestamps
+                    if word_timestamps:
+                        mel_seg = mel_segments[idx]
+                        add_word_timestamps(
+                            segments=current_segments,
+                            model=model,
+                            tokenizer=tokenizer,
+                            mel=mel_seg,
+                            num_frames=chunk_size,
+                            prepend_punctuations=prepend_punctuations,
+                            append_punctuations=append_punctuations,
+                            last_speech_timestamp=0.0,
+                        )
+
+                    # Clean empty segments
+                    for segment in current_segments:
+                        if segment["start"] == segment["end"] or segment["text"].strip() == "":
+                            segment["text"] = ""
+                            segment["tokens"] = []
+                            if "words" in segment:
+                                segment["words"] = []
+
+                    if verbose:
+                        for segment in current_segments:
+                            start, end, text = segment["start"], segment["end"], segment["text"]
+                            line = f"[{_format_timestamp(start)} --> {_format_timestamp(end)}] {text}"
+                            print(make_safe(line))
+
+                    all_segments.extend([
+                        {"id": i, **segment}
+                        for i, segment in enumerate(current_segments, start=len(all_segments))
+                    ])
+                    all_tokens.extend([
+                        token for segment in current_segments for token in segment["tokens"]
+                    ])
+
+                    pbar.update(chunk_size)
+
+                # Update prompt after batch
+                if not condition_on_previous_text:
+                    prompt_reset_since = len(all_tokens)
+                # If any result had high temperature, reset prompt
+                if any(r.temperature > 0.5 for r in batch_results):
+                    prompt_reset_since = len(all_tokens)
+
+    return dict(
+        text=tokenizer.decode(all_tokens[len(initial_prompt_tokens) if initial_prompt_tokens else 0:]),
+        segments=all_segments,
+        language=language,
+    )
+
+
 def _format_timestamp(seconds: float):
     assert seconds >= 0, "non-negative timestamp expected"
     milliseconds = round(seconds * 1000.0)
@@ -75,6 +333,7 @@ def transcribe(
     append_punctuations: str = "\"'.。,，!！?？:：”)]}、",
     clip_timestamps: Union[str, List[float]] = "0",
     hallucination_silence_threshold: Optional[float] = None,
+    batch_size: int = 1,
     **decode_options,
 ):
     """
@@ -259,6 +518,29 @@ def transcribe(
         all_tokens.extend(initial_prompt_tokens)
     else:
         initial_prompt_tokens = []
+
+    if batch_size > 1:
+        return _transcribe_batched(
+            model=model,
+            mel=mel,
+            tokenizer=tokenizer,
+            dtype=dtype,
+            content_frames=content_frames,
+            batch_size=batch_size,
+            decode_options=decode_options,
+            temperature=temperature,
+            compression_ratio_threshold=compression_ratio_threshold,
+            logprob_threshold=logprob_threshold,
+            no_speech_threshold=no_speech_threshold,
+            condition_on_previous_text=condition_on_previous_text,
+            initial_prompt_tokens=initial_prompt_tokens,
+            word_timestamps=word_timestamps,
+            prepend_punctuations=prepend_punctuations,
+            append_punctuations=append_punctuations,
+            verbose=verbose,
+            language=language,
+            seek_clips=seek_clips,
+        )
 
     def new_segment(
         *, start: float, end: float, tokens: mx.array, result: DecodingResult
